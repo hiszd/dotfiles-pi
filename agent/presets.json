@@ -1,0 +1,9 @@
+{
+  "readonly": {
+    "tools": ["read", "grep", "find", "ls"],
+    "instructions": "Read-only mode. You may inspect and search the codebase, but do NOT modify, edit, or write any files, and do not run commands that change state. The only tools available are read, grep, find, and ls."
+  },
+  "full": {
+    "tools": ["read", "bash", "edit", "write", "grep", "find", "ls"]
+  }
+}
