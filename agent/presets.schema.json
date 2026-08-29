@@ -8,6 +8,10 @@
     "$schema": {
       "type": "string",
       "description": "URI or relative path to this schema, used by JSON LSPs for validation."
+    },
+    "default": {
+      "type": "string",
+      "description": "Name of the preset to activate on session start. The session always opens in a preset (there is no 'no-preset' mode)."
     }
   },
   "additionalProperties": { "$ref": "#/$defs/preset" },

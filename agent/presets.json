@@ -1,5 +1,6 @@
 {
   "$schema": "presets.schema.json",
+  "default": "readonly",
   "readonly": {
     "tools": {
       "read": true,

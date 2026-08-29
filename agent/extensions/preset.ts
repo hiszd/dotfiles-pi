@@ -40,7 +40,6 @@
 
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
-import type { Api, Model } from "@earendil-works/pi-ai";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { CONFIG_DIR_NAME, DynamicBorder, getAgentDir } from "@earendil-works/pi-coding-agent";
 import { Container, Key, type SelectItem, SelectList, Text } from "@earendil-works/pi-tui";
@@ -91,51 +90,61 @@ interface PresetsConfig {
 }
 
 /**
- * Load presets from config files.
- * Project-local presets override global presets with the same name.
+ * Top-level keys in presets.json that are metadata, not presets.
+ * These are excluded from the preset map and from the cycle/selector list.
  */
-function loadPresets(cwd: string): PresetsConfig {
+const PRESET_META_KEYS = new Set(["$schema", "default"]);
+
+/**
+ * Load presets from config files. Project-local presets override global presets
+ * with the same name. Returns the presets map plus the optional `default` startup
+ * preset name (project default overrides global).
+ */
+function loadPresets(cwd: string): { presets: PresetsConfig; defaultName?: string } {
 	const globalPath = join(getAgentDir(), "presets.json");
 	const projectPath = join(cwd, CONFIG_DIR_NAME, "presets.json");
 
-	let globalPresets: PresetsConfig = {};
-	let projectPresets: PresetsConfig = {};
+	let globalRaw: Record<string, unknown> = {};
+	let projectRaw: Record<string, unknown> = {};
 
-	// Load global presets
 	if (existsSync(globalPath)) {
 		try {
-			const content = readFileSync(globalPath, "utf-8");
-			globalPresets = JSON.parse(content);
+			globalRaw = JSON.parse(readFileSync(globalPath, "utf-8"));
 		} catch (err) {
 			console.error(`Failed to load global presets from ${globalPath}: ${err}`);
 		}
 	}
 
-	// Load project presets
 	if (existsSync(projectPath)) {
 		try {
-			const content = readFileSync(projectPath, "utf-8");
-			projectPresets = JSON.parse(content);
+			projectRaw = JSON.parse(readFileSync(projectPath, "utf-8"));
 		} catch (err) {
 			console.error(`Failed to load project presets from ${projectPath}: ${err}`);
 		}
 	}
 
 	// Merge (project overrides global)
-	return { ...globalPresets, ...projectPresets };
-}
+	const merged = { ...globalRaw, ...projectRaw };
 
-interface OriginalState {
-	model: Model<Api> | undefined;
-	thinkingLevel: "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
-	tools: string[];
+	// Extract the startup default marker (if declared)
+	const defaultName = typeof merged["default"] === "string" ? merged["default"] : undefined;
+
+	// Keep only real preset entries (objects), dropping metadata like $schema/default
+	const presets: PresetsConfig = {};
+	for (const [name, value] of Object.entries(merged)) {
+		if (PRESET_META_KEYS.has(name)) continue;
+		if (value && typeof value === "object") {
+			presets[name] = value as Preset;
+		}
+	}
+
+	return { presets, defaultName };
 }
 
 export default function presetExtension(pi: ExtensionAPI) {
 	let presets: PresetsConfig = {};
 	let activePresetName: string | undefined;
 	let activePreset: Preset | undefined;
-	let originalState: OriginalState | undefined;
 	// Active per-tool filters for the current preset (compiled regexes)
 	let activeToolFilters: Record<string, CompiledFilter> = {};
 
@@ -164,15 +173,6 @@ export default function presetExtension(pi: ExtensionAPI) {
 	 * Apply a preset configuration.
 	 */
 	async function applyPreset(name: string, preset: Preset, ctx: ExtensionContext): Promise<boolean> {
-		// Snapshot state before the first preset is applied (i.e. only when transitioning from no-preset)
-		if (activePresetName === undefined) {
-			originalState = {
-				model: ctx.model,
-				thinkingLevel: pi.getThinkingLevel(),
-				tools: pi.getActiveTools(),
-			};
-		}
-
 		// Apply model if specified
 		if (preset.provider && preset.model) {
 			const model = ctx.modelRegistry.find(preset.provider, preset.model);
@@ -278,13 +278,6 @@ export default function presetExtension(pi: ExtensionAPI) {
 			};
 		});
 
-		// Add "None" option to clear preset
-		items.push({
-			value: "(none)",
-			label: "(none)",
-			description: "Clear active preset, restore defaults",
-		});
-
 		const result = await ctx.ui.custom<string | null>((tui, theme, _kb, done) => {
 			const container = new Container();
 			container.addChild(new DynamicBorder((str) => theme.fg("accent", str)));
@@ -327,25 +320,6 @@ export default function presetExtension(pi: ExtensionAPI) {
 
 		if (!result) return;
 
-		if (result === "(none)") {
-			// Clear preset and restore original state
-			activeToolFilters = {};
-			activePresetName = undefined;
-			activePreset = undefined;
-			if (originalState) {
-				if (originalState.model) {
-					await pi.setModel(originalState.model);
-				}
-				pi.setThinkingLevel(originalState.thinkingLevel);
-				pi.setActiveTools(originalState.tools);
-			} else {
-				pi.setActiveTools(["read", "bash", "edit", "write"]);
-			}
-			ctx.ui.notify("Preset cleared, defaults restored", "info");
-			updateStatus(ctx);
-			return;
-		}
-
 		const preset = presets[result];
 		if (preset) {
 			await applyPreset(result, preset, ctx);
@@ -379,29 +353,11 @@ export default function presetExtension(pi: ExtensionAPI) {
 			return;
 		}
 
-		const cycleList = ["(none)", ...presetNames];
-		const currentName = activePresetName ?? "(none)";
+		const cycleList = presetNames;
+		const currentName = activePresetName ?? presetNames[0];
 		const currentIndex = cycleList.indexOf(currentName);
 		const nextIndex = currentIndex === -1 ? 0 : (currentIndex + 1) % cycleList.length;
 		const nextName = cycleList[nextIndex];
-
-		if (nextName === "(none)") {
-			activeToolFilters = {};
-			activePresetName = undefined;
-			activePreset = undefined;
-			if (originalState) {
-				if (originalState.model) {
-					await pi.setModel(originalState.model);
-				}
-				pi.setThinkingLevel(originalState.thinkingLevel);
-				pi.setActiveTools(originalState.tools);
-			} else {
-				pi.setActiveTools(["read", "bash", "edit", "write"]);
-			}
-			ctx.ui.notify("Preset cleared, defaults restored", "info");
-			updateStatus(ctx);
-			return;
-		}
 
 		const preset = presets[nextName];
 		if (!preset) return;
@@ -502,8 +458,10 @@ export default function presetExtension(pi: ExtensionAPI) {
 
 	// Initialize on session start
 	pi.on("session_start", async (_event, ctx) => {
-		// Load presets from config files
-		presets = loadPresets(ctx.cwd);
+		// Load presets from config files (and the optional default marker)
+		const loaded = loadPresets(ctx.cwd);
+		presets = loaded.presets;
+		const configDefault = loaded.defaultName;
 
 		const presetFlag = pi.getFlag("preset");
 		const flagName = typeof presetFlag === "string" && presetFlag ? presetFlag : undefined;
@@ -511,7 +469,7 @@ export default function presetExtension(pi: ExtensionAPI) {
 		// Determine which preset to activate on startup, in priority order:
 		//   1. explicit --preset flag (highest priority)
 		//   2. a preset persisted by a previous turn in this session (restore-on-continue)
-		//   3. default to "readonly" so a fresh session opens in safe read-only mode
+		//   3. the preset marked "default" in presets.json (we never start in a no-preset state)
 		let initialPreset: string | undefined = flagName;
 
 		if (!initialPreset) {
@@ -524,8 +482,16 @@ export default function presetExtension(pi: ExtensionAPI) {
 			}
 		}
 
-		if (!initialPreset && presets["readonly"]) {
-			initialPreset = "readonly";
+		// Start in the preset marked as default; fall back to "readonly" for safety,
+		// then to the first defined preset. A session always opens in a preset.
+		if (!initialPreset) {
+			if (configDefault && presets[configDefault]) {
+				initialPreset = configDefault;
+			} else if (presets["readonly"]) {
+				initialPreset = "readonly";
+			} else {
+				initialPreset = getPresetOrder()[0];
+			}
 		}
 
 		if (initialPreset) {
