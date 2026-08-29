@@ -1,0 +1,9 @@
+# Credentials — never commit
+agent/auth.json
+
+# Local / auto-generated state
+agent/models-store.json
+agent/settings.json
+
+# Session logs
+agent/sessions/
