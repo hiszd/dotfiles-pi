@@ -1,9 +1,52 @@
 {
+  "$schema": "presets.schema.json",
   "readonly": {
-    "tools": ["read", "grep", "find", "ls"],
+    "tools": {
+      "read": true,
+      "grep": true,
+      "find": true,
+      "ls": true,
+      "bash": false,
+      "edit": false,
+      "write": false
+    },
     "instructions": "Read-only mode. You may inspect and search the codebase, but do NOT modify, edit, or write any files, and do not run commands that change state. The only tools available are read, grep, find, and ls."
   },
   "full": {
-    "tools": ["read", "bash", "edit", "write", "grep", "find", "ls"]
+    "tools": {
+      "read": true,
+      "bash": true,
+      "edit": true,
+      "write": true,
+      "grep": true,
+      "find": true,
+      "ls": true
+    }
+  },
+  "git-safe": {
+    "tools": {
+      "read": true,
+      "grep": true,
+      "find": true,
+      "ls": true,
+      "bash": {
+        "allow": ["\\bgit\\s"],
+        "deny": [
+          "reset\\s+--(hard|merge|keep)",
+          "\\bclean\\b",
+          "push[\\s\\S]*--(force|-f|force-with-lease)",
+          "push[\\s\\S]*--delete",
+          "branch[\\s\\S]*-D",
+          "checkout[\\s\\S]*-B",
+          "stash[\\s\\S]*(drop|clear)",
+          "\\brebase\\b",
+          "commit[\\s\\S]*--amend",
+          "filter-(branch|repo)",
+          "tag[\\s\\S]*-d"
+        ],
+        "confirm": true
+      }
+    },
+    "instructions": "Use git via bash. Allowed git commands run without prompting; destructive git commands are blocked without prompting; any other bash command is confirmed before running."
   }
 }

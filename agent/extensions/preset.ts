@@ -46,6 +46,18 @@ import { CONFIG_DIR_NAME, DynamicBorder, getAgentDir } from "@earendil-works/pi-
 import { Container, Key, type SelectItem, SelectList, Text } from "@earendil-works/pi-tui";
 
 // Preset configuration
+interface ToolPermission {
+	/** Regex patterns. If non-empty, a call must match at least one to be allowed (no prompt). */
+	allow?: string[];
+	/** Regex patterns. If any matches, the call is blocked without prompting. */
+	deny?: string[];
+	/** If true, calls matching neither allow nor deny prompt the user; else allowed silently. */
+	confirm?: boolean;
+}
+
+/** A tool entry is either a boolean (enabled/disabled) or a permission object (enabled + filtered). */
+type ToolEntry = boolean | ToolPermission;
+
 interface Preset {
 	/** Provider name (e.g., "anthropic", "openai") */
 	provider?: string;
@@ -53,10 +65,25 @@ interface Preset {
 	model?: string;
 	/** Thinking level */
 	thinkingLevel?: "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
-	/** Tools to enable (replaces default set) */
-	tools?: string[];
+	/** Tools keyed by name. Value: true (enabled), false (disabled), or a
+	 *  { allow?, deny?, confirm? } object (enabled + filtered). Unlisted tools are disabled. */
+	tools?: Record<string, ToolEntry>;
 	/** Instructions to append to system prompt */
 	instructions?: string;
+}
+
+interface CompiledFilter {
+	allow: RegExp[];
+	deny: RegExp[];
+	confirm: boolean;
+}
+
+function compileFilter(f: ToolPermission): CompiledFilter {
+	return {
+		allow: (f.allow ?? []).map((p) => new RegExp(p)),
+		deny: (f.deny ?? []).map((p) => new RegExp(p)),
+		confirm: f.confirm ?? false,
+	};
 }
 
 interface PresetsConfig {
@@ -109,12 +136,29 @@ export default function presetExtension(pi: ExtensionAPI) {
 	let activePresetName: string | undefined;
 	let activePreset: Preset | undefined;
 	let originalState: OriginalState | undefined;
+	// Active per-tool filters for the current preset (compiled regexes)
+	let activeToolFilters: Record<string, CompiledFilter> = {};
 
 	// Register --preset CLI flag
 	pi.registerFlag("preset", {
 		description: "Preset configuration to use",
 		type: "string",
 	});
+
+	// Compile the active filter map from a preset's tool entries.
+	function compilePresetFilters(preset: Preset): Record<string, CompiledFilter> {
+		const result: Record<string, CompiledFilter> = {};
+		const tools = preset.tools;
+		if (!tools) return result;
+		const allToolNames = pi.getAllTools().map((t) => t.name);
+		for (const [toolName, entry] of Object.entries(tools)) {
+			if (typeof entry === "boolean") continue; // no filters on a plain boolean
+			if (allToolNames.includes(toolName)) {
+				result[toolName] = compileFilter(entry);
+			}
+		}
+		return result;
+	}
 
 	/**
 	 * Apply a preset configuration.
@@ -147,11 +191,15 @@ export default function presetExtension(pi: ExtensionAPI) {
 			pi.setThinkingLevel(preset.thinkingLevel);
 		}
 
-		// Apply tools if specified
-		if (preset.tools && preset.tools.length > 0) {
+		// Apply tools if specified (map form: name -> true | false | {allow,deny,confirm})
+		if (preset.tools) {
 			const allToolNames = pi.getAllTools().map((t) => t.name);
-			const validTools = preset.tools.filter((t) => allToolNames.includes(t));
-			const invalidTools = preset.tools.filter((t) => !allToolNames.includes(t));
+			// Enabled tools are those listed with a true/object value (false disables explicitly).
+			const requestedNames = Object.keys(preset.tools);
+			const validTools = requestedNames.filter(
+				(n) => allToolNames.includes(n) && preset.tools![n] !== false,
+			);
+			const invalidTools = requestedNames.filter((n) => !allToolNames.includes(n));
 
 			if (invalidTools.length > 0) {
 				ctx.ui.notify(`Preset "${name}": Unknown tools: ${invalidTools.join(", ")}`, "warning");
@@ -160,6 +208,11 @@ export default function presetExtension(pi: ExtensionAPI) {
 			if (validTools.length > 0) {
 				pi.setActiveTools(validTools);
 			}
+
+			// Compile per-tool filters for this preset
+			activeToolFilters = compilePresetFilters(preset);
+		} else {
+			activeToolFilters = {};
 		}
 
 		// Store active preset for system prompt injection
@@ -182,7 +235,14 @@ export default function presetExtension(pi: ExtensionAPI) {
 			parts.push(`thinking:${preset.thinkingLevel}`);
 		}
 		if (preset.tools) {
-			parts.push(`tools:${preset.tools.join(",")}`);
+			const enabled = Object.entries(preset.tools)
+				.filter(([, v]) => v !== false)
+				.map(([n]) => n);
+			const hasFilters = Object.values(preset.tools).some(
+				(v) => typeof v === "object" && !!(v.allow || v.deny),
+			);
+			parts.push(`tools:${enabled.join(",")}`);
+			if (hasFilters) parts.push("filtered");
 		}
 		if (preset.instructions) {
 			const truncated =
@@ -269,6 +329,7 @@ export default function presetExtension(pi: ExtensionAPI) {
 
 		if (result === "(none)") {
 			// Clear preset and restore original state
+			activeToolFilters = {};
 			activePresetName = undefined;
 			activePreset = undefined;
 			if (originalState) {
@@ -325,6 +386,7 @@ export default function presetExtension(pi: ExtensionAPI) {
 		const nextName = cycleList[nextIndex];
 
 		if (nextName === "(none)") {
+			activeToolFilters = {};
 			activePresetName = undefined;
 			activePreset = undefined;
 			if (originalState) {
@@ -380,6 +442,53 @@ export default function presetExtension(pi: ExtensionAPI) {
 			// Otherwise show selector
 			await showPresetSelector(ctx);
 		},
+	});
+
+	// Enforce per-tool allow/deny/confirm filters from the active preset.
+	// Buckets per call: deny -> block (no prompt); allow -> allow (no prompt);
+	// neither -> confirm if `confirm:true` else allow (no prompt). Deny wins on overlap.
+	pi.on("tool_call", async (event, ctx) => {
+		const rule = activeToolFilters[event.toolName];
+		if (!rule) return undefined;
+
+		// Shell tools expose `command`; other tools use their serialized args.
+		const input = event.input as { command?: unknown } | undefined;
+		const text =
+			typeof input?.command === "string"
+				? input.command
+				: JSON.stringify(event.input ?? {});
+
+		// 1) deny -> stop without prompting
+		if (rule.deny.some((re) => re.test(text))) {
+			return {
+				block: true,
+				reason: `Blocked by preset "${activePresetName}" deny rule (${event.toolName})`,
+			};
+		}
+
+		// 2) allow -> allow without prompting
+		if (rule.allow.length > 0 && rule.allow.some((re) => re.test(text))) {
+			return undefined;
+		}
+
+		// 3) matches neither allow nor deny
+		if (rule.confirm) {
+			if (!ctx.hasUI) {
+				return {
+					block: true,
+					reason: `Blocked by preset "${activePresetName}" (no UI to confirm ${event.toolName})`,
+				};
+			}
+			const ok = await ctx.ui.confirm(
+				`Preset "${activePresetName}"`,
+				`No allow/deny rule for this ${event.toolName} call:\n\n  ${text}\n\nAllow it?`,
+			);
+			if (!ok) {
+				return { block: true, reason: `Blocked by user (preset "${activePresetName}")` };
+			}
+		}
+
+		return undefined;
 	});
 
 	// Inject preset instructions into system prompt

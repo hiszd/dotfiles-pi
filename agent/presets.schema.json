@@ -1,0 +1,72 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "presets.schema.json",
+  "title": "Pi Presets",
+  "description": "Schema for ~/.pi/agent/presets.json (and project-local <cwd>/.pi/presets.json).",
+  "type": "object",
+  "properties": {
+    "$schema": {
+      "type": "string",
+      "description": "URI or relative path to this schema, used by JSON LSPs for validation."
+    }
+  },
+  "additionalProperties": { "$ref": "#/$defs/preset" },
+  "$defs": {
+    "preset": {
+      "type": "object",
+      "description": "A named preset: configures model, thinking level, enabled tools, and system-prompt instructions.",
+      "properties": {
+        "provider": {
+          "type": "string",
+          "description": "Provider id, e.g. \"anthropic\", \"openai-codex\"."
+        },
+        "model": {
+          "type": "string",
+          "description": "Model id, e.g. \"claude-sonnet-4-5\"."
+        },
+        "thinkingLevel": {
+          "type": "string",
+          "enum": ["off", "minimal", "low", "medium", "high", "xhigh", "max"]
+        },
+        "tools": { "$ref": "#/$defs/tools" },
+        "instructions": {
+          "type": "string",
+          "description": "Text appended to the system prompt while this preset is active."
+        }
+      },
+      "additionalProperties": false
+    },
+    "tools": {
+      "type": "object",
+      "description": "Tools keyed by name. Value is true (enabled), false (disabled), or a permission object (enabled + filtered). Unlisted tools are disabled.",
+      "additionalProperties": { "$ref": "#/$defs/toolEntry" }
+    },
+    "toolEntry": {
+      "oneOf": [
+        { "type": "boolean", "description": "true = enabled, false = disabled." },
+        { "$ref": "#/$defs/toolPermission" }
+      ]
+    },
+    "toolPermission": {
+      "type": "object",
+      "description": "Enabled tool with granular command filtering (regex tested against bash `command`, or JSON.stringify(args) for other tools).",
+      "properties": {
+        "allow": {
+          "type": "array",
+          "items": { "type": "string" },
+          "description": "Regex patterns. If non-empty, a call must match at least one to be allowed without prompting."
+        },
+        "deny": {
+          "type": "array",
+          "items": { "type": "string" },
+          "description": "Regex patterns. If any matches, the call is blocked without prompting. Wins over allow on overlap."
+        },
+        "confirm": {
+          "type": "boolean",
+          "description": "If true, calls matching neither allow nor deny prompt the user; otherwise they are allowed silently."
+        }
+      },
+      "additionalProperties": false
+    }
+  }
+}
