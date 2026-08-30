@@ -48,8 +48,36 @@
     "toolEntry": {
       "oneOf": [
         { "type": "boolean", "description": "true = enabled, false = disabled." },
-        { "$ref": "#/$defs/toolPermission" }
+        { "$ref": "#/$defs/toolPermission" },
+        { "$ref": "#/$defs/gitToolPermission" }
       ]
+    },
+    "gitToolPermission": {
+      "type": "object",
+      "description": "Structured permissions for the custom git tool. Operations are classified as read or write by the tool.",
+      "properties": {
+        "permissions": {
+          "type": "object",
+          "properties": {
+            "read": {
+              "type": "string",
+              "enum": ["allow", "deny", "confirm"]
+            },
+            "write": {
+              "type": "string",
+              "enum": ["allow", "deny", "confirm"]
+            }
+          },
+          "additionalProperties": false
+        },
+        "otherwise": {
+          "type": "string",
+          "enum": ["allow", "deny", "confirm"],
+          "description": "Action for unknown or unclassified Git operations. Defaults to confirm."
+        }
+      },
+      "required": ["permissions"],
+      "additionalProperties": false
     },
     "toolPermission": {
       "type": "object",

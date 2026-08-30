@@ -43,6 +43,7 @@ import { join } from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { CONFIG_DIR_NAME, DynamicBorder, getAgentDir } from "@earendil-works/pi-coding-agent";
 import { Container, Key, type SelectItem, SelectList, Text } from "@earendil-works/pi-tui";
+import { getGitOperationGroup, type GitOperationGroup } from "./git-operations.ts";
 
 // Preset configuration
 interface ToolPermission {
@@ -54,8 +55,16 @@ interface ToolPermission {
 	confirm?: boolean;
 }
 
+type PermissionDecision = "allow" | "deny" | "confirm";
+
+/** Structured permissions for the custom Git tool. */
+interface GitToolPermission {
+	permissions?: Partial<Record<GitOperationGroup, PermissionDecision>>;
+	otherwise?: PermissionDecision;
+}
+
 /** A tool entry is either a boolean (enabled/disabled) or a permission object (enabled + filtered). */
-type ToolEntry = boolean | ToolPermission;
+type ToolEntry = boolean | ToolPermission | GitToolPermission;
 
 interface Preset {
 	/** Provider name (e.g., "anthropic", "openai") */
@@ -65,7 +74,8 @@ interface Preset {
 	/** Thinking level */
 	thinkingLevel?: "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
 	/** Tools keyed by name. Value: true (enabled), false (disabled), or a
-	 *  { allow?, deny?, confirm? } object (enabled + filtered). Unlisted tools are disabled. */
+	 *  permission object. Unlisted tools are disabled. The custom `git` tool
+	 *  accepts { permissions: { read?, write? }, otherwise? }. */
 	tools?: Record<string, ToolEntry>;
 	/** Instructions to append to system prompt */
 	instructions?: string;
@@ -83,6 +93,18 @@ function compileFilter(f: ToolPermission): CompiledFilter {
 		deny: (f.deny ?? []).map((p) => new RegExp(p)),
 		confirm: f.confirm ?? false,
 	};
+}
+
+function isGitToolPermission(entry: ToolEntry): entry is GitToolPermission {
+	return typeof entry === "object" && ("permissions" in entry || "otherwise" in entry);
+}
+
+function isToolPermission(entry: ToolEntry): entry is ToolPermission {
+	return typeof entry === "object" && ("allow" in entry || "deny" in entry || "confirm" in entry);
+}
+
+function normalizePermissionDecision(value: unknown, fallback: PermissionDecision): PermissionDecision {
+	return value === "allow" || value === "deny" || value === "confirm" ? value : fallback;
 }
 
 interface PresetsConfig {
@@ -147,6 +169,7 @@ export default function presetExtension(pi: ExtensionAPI) {
 	let activePreset: Preset | undefined;
 	// Active per-tool filters for the current preset (compiled regexes)
 	let activeToolFilters: Record<string, CompiledFilter> = {};
+	let activeGitPermission: GitToolPermission | undefined;
 
 	// Register --preset CLI flag
 	pi.registerFlag("preset", {
@@ -157,12 +180,22 @@ export default function presetExtension(pi: ExtensionAPI) {
 	// Compile the active filter map from a preset's tool entries.
 	function compilePresetFilters(preset: Preset): Record<string, CompiledFilter> {
 		const result: Record<string, CompiledFilter> = {};
+		activeGitPermission = undefined;
 		const tools = preset.tools;
 		if (!tools) return result;
 		const allToolNames = pi.getAllTools().map((t) => t.name);
 		for (const [toolName, entry] of Object.entries(tools)) {
 			if (typeof entry === "boolean") continue; // no filters on a plain boolean
-			if (allToolNames.includes(toolName)) {
+			if (!allToolNames.includes(toolName)) continue;
+
+			if (toolName === "git" && isGitToolPermission(entry)) {
+				activeGitPermission = entry;
+				continue;
+			}
+
+			// Structured Git permissions are not regular-expression filters.
+			// Preserve the existing generic filter behavior for all other tools.
+			if (isToolPermission(entry)) {
 				result[toolName] = compileFilter(entry);
 			}
 		}
@@ -191,7 +224,7 @@ export default function presetExtension(pi: ExtensionAPI) {
 			pi.setThinkingLevel(preset.thinkingLevel);
 		}
 
-		// Apply tools if specified (map form: name -> true | false | {allow,deny,confirm})
+		// Apply tools if specified (map form: name -> true | false | permission object)
 		if (preset.tools) {
 			const allToolNames = pi.getAllTools().map((t) => t.name);
 			// Enabled tools are those listed with a true/object value (false disables explicitly).
@@ -213,6 +246,7 @@ export default function presetExtension(pi: ExtensionAPI) {
 			activeToolFilters = compilePresetFilters(preset);
 		} else {
 			activeToolFilters = {};
+			activeGitPermission = undefined;
 		}
 
 		// Store active preset for system prompt injection
@@ -239,7 +273,11 @@ export default function presetExtension(pi: ExtensionAPI) {
 				.filter(([, v]) => v !== false)
 				.map(([n]) => n);
 			const hasFilters = Object.values(preset.tools).some(
-				(v) => typeof v === "object" && !!(v.allow || v.deny),
+				(v) =>
+					typeof v === "object" &&
+					(("allow" in v && Array.isArray(v.allow) && v.allow.length > 0) ||
+						("deny" in v && Array.isArray(v.deny) && v.deny.length > 0) ||
+						("permissions" in v && v.permissions !== undefined)),
 			);
 			parts.push(`tools:${enabled.join(",")}`);
 			if (hasFilters) parts.push("filtered");
@@ -400,10 +438,43 @@ export default function presetExtension(pi: ExtensionAPI) {
 		},
 	});
 
-	// Enforce per-tool allow/deny/confirm filters from the active preset.
-	// Buckets per call: deny -> block (no prompt); allow -> allow (no prompt);
-	// neither -> confirm if `confirm:true` else allow (no prompt). Deny wins on overlap.
+	// Enforce per-tool filters from the active preset. Generic tools use the
+	// legacy regex rules; the structured Git tool is filtered by operation group.
 	pi.on("tool_call", async (event, ctx) => {
+		if (event.toolName === "git" && activeGitPermission) {
+			const operation = (event.input as { operation?: unknown } | undefined)?.operation;
+			const group = getGitOperationGroup(operation);
+			const fallback = normalizePermissionDecision(activeGitPermission.otherwise, "confirm");
+			const decision = normalizePermissionDecision(
+				group ? activeGitPermission.permissions?.[group] : undefined,
+				fallback,
+			);
+
+			if (decision === "deny") {
+				return {
+					block: true,
+					reason: `Blocked by preset "${activePresetName}" (${group ?? "unknown"} Git operation)`,
+				};
+			}
+
+			if (decision === "confirm") {
+				if (!ctx.hasUI) {
+					return {
+						block: true,
+						reason: `Blocked by preset "${activePresetName}" (no UI to confirm Git operation)`,
+					};
+				}
+
+				const ok = await ctx.ui.confirm(
+					`Preset "${activePresetName}"`,
+					`Allow Git ${group ?? "unknown"} operation "${String(operation)}"?`,
+				);
+				if (!ok) return { block: true, reason: `Blocked by user (preset "${activePresetName}")` };
+			}
+
+			return undefined;
+		}
+
 		const rule = activeToolFilters[event.toolName];
 		if (!rule) return undefined;
 

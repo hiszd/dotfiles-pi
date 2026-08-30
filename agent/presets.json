@@ -1,17 +1,24 @@
 {
   "$schema": "presets.schema.json",
-  "default": "readonly",
-  "readonly": {
+  "default": "plan",
+  "plan": {
     "tools": {
       "read": true,
       "grep": true,
       "find": true,
       "ls": true,
+      "git": {
+        "permissions": {
+          "read": "allow",
+          "write": "deny"
+        },
+        "otherwise": "deny"
+      },
       "bash": false,
       "edit": false,
       "write": false
     },
-    "instructions": "Read-only mode. You may inspect and search the codebase, but do NOT modify, edit, or write any files, and do not run commands that change state. The only tools available are read, grep, find, and ls."
+    "instructions": "Read-only mode. You may inspect and search the codebase, but do NOT modify, edit, or write any files, and do not run commands that change state. The only tools available are read, grep, find, ls, and the read-only operations of the git tool."
   },
   "full": {
     "tools": {
@@ -20,34 +27,9 @@
       "edit": true,
       "write": true,
       "grep": true,
+      "git": true,
       "find": true,
       "ls": true
     }
-  },
-  "git-safe": {
-    "tools": {
-      "read": true,
-      "grep": true,
-      "find": true,
-      "ls": true,
-      "bash": {
-        "allow": ["\\bgit\\s"],
-        "deny": [
-          "reset\\s+--(hard|merge|keep)",
-          "\\bclean\\b",
-          "push[\\s\\S]*--(force|-f|force-with-lease)",
-          "push[\\s\\S]*--delete",
-          "branch[\\s\\S]*-D",
-          "checkout[\\s\\S]*-B",
-          "stash[\\s\\S]*(drop|clear)",
-          "\\brebase\\b",
-          "commit[\\s\\S]*--amend",
-          "filter-(branch|repo)",
-          "tag[\\s\\S]*-d"
-        ],
-        "confirm": true
-      }
-    },
-    "instructions": "Use git via bash. Allowed git commands run without prompting; destructive git commands are blocked without prompting; any other bash command is confirmed before running."
   }
 }
