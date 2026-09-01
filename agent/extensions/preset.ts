@@ -43,7 +43,7 @@ import { join } from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { CONFIG_DIR_NAME, DynamicBorder, getAgentDir } from "@earendil-works/pi-coding-agent";
 import { Container, Key, type SelectItem, SelectList, Text } from "@earendil-works/pi-tui";
-import { getGitOperationGroup, type GitOperationGroup } from "./git-operations.ts";
+import { getGitOperationGroup, type GitOperationGroup } from "./lib/git-operations.ts";
 
 // Preset configuration
 interface ToolPermission {

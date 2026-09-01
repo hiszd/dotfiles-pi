@@ -5,7 +5,7 @@ import {
 	buildGitArgs,
 	getGitOperationGroup,
 	type GitParamsValue,
-} from "../git-operations.ts";
+} from "../lib/git-operations.ts";
 
 function params(input: GitParamsValue): GitParamsValue {
 	return input;

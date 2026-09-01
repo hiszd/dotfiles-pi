@@ -25,7 +25,7 @@ import {
 	getGitOperationGroup,
 	type GitOperation,
 	type GitParamsValue,
-} from "./git-operations.ts";
+} from "./lib/git-operations.ts";
 
 const GitParams = Type.Object({
 	operation: StringEnum(GIT_OPERATIONS, {
