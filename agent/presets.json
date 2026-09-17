@@ -16,9 +16,10 @@
       },
       "bash": false,
       "edit": false,
-      "write": false
+      "write": false,
+      "webfetch": true
     },
-    "instructions": "Read-only mode. You may inspect and search the codebase, but do NOT modify, edit, or write any files, and do not run commands that change state. The only tools available are read, grep, find, ls, and the read-only operations of the git tool."
+    "instructions": "Read-only mode. You may inspect and search the codebase, but do NOT modify, edit, or write any files, and do not run commands that change state. The only tools available are read, grep, find, ls, the read-only webfetch web tool, and the read-only operations of the git tool."
   },
   "full": {
     "tools": {
@@ -29,7 +30,8 @@
       "grep": true,
       "git": true,
       "find": true,
-      "ls": true
+      "ls": true,
+      "webfetch": true
     }
   }
 }
