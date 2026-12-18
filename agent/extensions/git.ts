@@ -19,6 +19,7 @@ import {
 import { Text } from "@earendil-works/pi-tui";
 import { StringEnum } from "@earendil-works/pi-ai";
 import { Type } from "typebox";
+import { applyGitHunk, applyGitLine } from "./lib/git-hunks.ts";
 import {
 	buildGitArgs,
 	GIT_OPERATIONS,
@@ -51,6 +52,18 @@ const GitParams = Type.Object({
 			description: "Action for the stash operation",
 		}),
 	),
+	hunk: Type.Optional(
+		Type.Integer({
+			minimum: 1,
+			description: "Positive hunk number in the current per-file diff; numbering is recalculated when the operation runs",
+		}),
+	),
+	line: Type.Optional(
+		Type.Integer({
+			minimum: 1,
+			description: "1-based changed-line number in the current per-file diff; only +/- lines count, and numbering is recalculated when the operation runs",
+		}),
+	),
 });
 
 interface GitDetails {
@@ -79,7 +92,7 @@ export default function gitExtension(pi: ExtensionAPI): void {
 			"Do not use git with arbitrary command-line arguments; provide structured operation parameters.",
 		],
 		description:
-			"Run a structured Git operation in the current project. Supports read operations such as status, diff, log, show, blame, and ls-files, plus explicit write operations such as add, commit, reset, merge, rebase, and push. Do not use this tool with arbitrary shell commands; choose the matching operation.",
+			"Run a structured Git operation in the current project. Read operations include status, diff, diff-cached (staged changes), log, show, blame, and ls-files. Write operations include add, restore-staged (unstage paths while preserving working-tree changes), stage-hunk, unstage-hunk, stage-line, unstage-line, commit, reset, merge, rebase, and push. Hunk operations select one hunk; line operations select one changed (+/-) line by its 1-based order in the current per-file diff. Stage operations select from the unstaged diff; unstage operations select from the staged diff and reverse-apply to the index. These operations require one tracked textual file, and selection numbers are recalculated when each operation runs. Untracked files and binary changes are unsupported. Do not use this tool with arbitrary shell commands; choose the matching operation.",
 		parameters: GitParams,
 
 		async execute(_toolCallId, params, signal, _onUpdate, ctx) {
@@ -88,13 +101,25 @@ export default function gitExtension(pi: ExtensionAPI): void {
 			if (group === undefined) throw new Error(`Unknown Git operation: ${String(params.operation)}`);
 
 			const args = buildGitArgs(params as GitParamsValue);
-			const result = await pi.exec("git", args, {
-				cwd: ctx.cwd,
-				signal,
-			});
+			const runGit = (commandArgs: string[], commandSignal?: AbortSignal) =>
+				pi.exec("git", commandArgs, { cwd: ctx.cwd, signal: commandSignal });
+			const selectedPath = params.path?.trim() ? params.path : params.paths?.[0] ?? "";
+			const result = operation === "stage-hunk" || operation === "unstage-hunk"
+				? await applyGitHunk(
+						{ operation, path: selectedPath, hunk: params.hunk as number, diffArgs: args, signal },
+						runGit,
+					)
+				: operation === "stage-line" || operation === "unstage-line"
+					? await applyGitLine(
+						{ operation, path: selectedPath, line: params.line as number, diffArgs: args, signal },
+						runGit,
+					)
+					: await runGit(args, signal);
 
-			const output = [result.stdout, result.stderr].filter((part) => part.length > 0).join("\n");
-			if (result.code !== 0) {
+			const output = "output" in result
+				? result.output || `Applied ${operation.endsWith("line") ? "line" : "hunk"} ${operation.endsWith("line") ? params.line : params.hunk} from ${selectedPath}`
+				: [result.stdout, result.stderr].filter((part) => part.length > 0).join("\n");
+			if ("code" in result && result.code !== 0) {
 				throw new Error(`git ${operation} failed (exit ${result.code}):\n${output || "(no output)"}`);
 			}
 
@@ -106,7 +131,7 @@ export default function gitExtension(pi: ExtensionAPI): void {
 				operation,
 				group,
 				args,
-				exitCode: result.code,
+				exitCode: "code" in result ? result.code : 0,
 			};
 
 			let text = truncation.content;

@@ -4,6 +4,7 @@ export type GitOperationGroup = (typeof GIT_OPERATION_GROUPS)[number];
 export const GIT_OPERATIONS = [
 	"status",
 	"diff",
+	"diff-cached",
 	"log",
 	"show",
 	"blame",
@@ -12,6 +13,11 @@ export const GIT_OPERATIONS = [
 	"rev-parse",
 	"remote-list",
 	"add",
+	"restore-staged",
+	"stage-hunk",
+	"unstage-hunk",
+	"stage-line",
+	"unstage-line",
 	"commit",
 	"checkout",
 	"switch",
@@ -47,11 +53,14 @@ export type GitParamsValue = {
 	resetMode?: "soft" | "mixed" | "hard" | "merge" | "keep";
 	force?: boolean;
 	stashAction?: "push" | "pop" | "apply" | "drop" | "clear";
+	hunk?: number;
+	line?: number;
 };
 
 const READ_OPERATIONS = new Set<GitOperation>([
 	"status",
 	"diff",
+	"diff-cached",
 	"log",
 	"show",
 	"blame",
@@ -112,6 +121,8 @@ export function buildGitArgs(params: GitParamsValue): string[] {
 			return ["status", "--short", "--branch"];
 		case "diff":
 			return withPaths(["diff", "--no-ext-diff", "--no-textconv", ...(base === undefined ? [] : [base])], paths);
+		case "diff-cached":
+			return withPaths(["diff", "--cached", "--no-ext-diff", "--no-textconv"], paths);
 		case "log": {
 			const limit = Math.min(100, Math.max(1, Math.trunc(params.limit ?? 20)));
 			return withPaths(["log", "--oneline", "-n", String(limit), ...(revision === undefined ? [] : [revision])], paths);
@@ -133,6 +144,31 @@ export function buildGitArgs(params: GitParamsValue): string[] {
 		case "add":
 			if (paths.length === 0) throw new Error("git add requires at least one path");
 			return ["add", "--", ...paths];
+		case "restore-staged":
+			if (paths.length === 0) throw new Error("git restore-staged requires at least one path");
+			return ["restore", "--staged", "--", ...paths];
+		case "stage-hunk":
+		case "unstage-hunk": {
+			if (paths.length !== 1) throw new Error(`git ${params.operation} requires exactly one path`);
+			if (!Number.isInteger(params.hunk) || (params.hunk ?? 0) < 1) {
+				throw new Error(`git ${params.operation} requires a positive integer hunk number`);
+			}
+			const literalPath = `:(literal)${paths[0]}`;
+			return params.operation === "stage-hunk"
+				? ["diff", "--no-ext-diff", "--no-textconv", "--", literalPath]
+				: ["diff", "--cached", "--no-ext-diff", "--no-textconv", "--", literalPath];
+		}
+		case "stage-line":
+		case "unstage-line": {
+			if (paths.length !== 1) throw new Error(`git ${params.operation} requires exactly one path`);
+			if (!Number.isInteger(params.line) || (params.line ?? 0) < 1) {
+				throw new Error(`git ${params.operation} requires a positive integer line number`);
+			}
+			const literalPath = `:(literal)${paths[0]}`;
+			return params.operation === "stage-line"
+				? ["diff", "--no-ext-diff", "--no-textconv", "--", literalPath]
+				: ["diff", "--cached", "--no-ext-diff", "--no-textconv", "--", literalPath];
+		}
 		case "commit":
 			return ["commit", "-m", required(params.message, "message")];
 		case "checkout":
