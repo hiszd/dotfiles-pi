@@ -17,7 +17,10 @@
       "bash": false,
       "edit": false,
       "write": false,
-      "webfetch": true
+      "webfetch": true,
+      "Agent": true,
+      "get_subagent_result": true,
+      "steer_subagent": true
     },
     "instructions": "Read-only mode. You may inspect and search the codebase, but do NOT modify, edit, or write any files, and do not run commands that change state. The only tools available are read, grep, find, ls, the read-only webfetch web tool, and the read-only operations of the git tool."
   },
@@ -31,7 +34,10 @@
       "git": true,
       "find": true,
       "ls": true,
-      "webfetch": true
+      "webfetch": true,
+      "Agent": true,
+      "get_subagent_result": true,
+      "steer_subagent": true
     }
   }
 }

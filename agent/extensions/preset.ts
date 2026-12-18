@@ -36,14 +36,27 @@
  * - `Ctrl+Shift+U` - cycle through presets
  *
  * CLI flags always override preset values.
+ *
+ * Subagents (pi-subagents) inherit the orchestrator's active preset as a
+ * hard ceiling. Tools an agent definition requires beyond the preset are an
+ * escape hatch: the user is asked to confirm them on every spawn, and only
+ * a confirmation grants them (for that spawn only). `subagentEscapes` in a
+ * preset pre-approves specific tools per agent type without prompting.
  */
 
-import { existsSync, readFileSync } from "node:fs";
-import { join } from "node:path";
+import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { basename, join } from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { CONFIG_DIR_NAME, DynamicBorder, getAgentDir } from "@earendil-works/pi-coding-agent";
+import { CONFIG_DIR_NAME, DynamicBorder, getAgentDir, parseFrontmatter, SessionManager } from "@earendil-works/pi-coding-agent";
 import { Container, Key, type SelectItem, SelectList, Text } from "@earendil-works/pi-tui";
 import { getGitOperationGroup, type GitOperationGroup } from "./lib/git-operations.ts";
+import {
+	computeEscapeTools,
+	DEFAULT_AGENT_TOOLS,
+	grantFileName,
+	parseAgentTools,
+	presetEnabledTools,
+} from "./lib/preset-subagents.ts";
 
 // Preset configuration
 interface ToolPermission {
@@ -79,6 +92,10 @@ interface Preset {
 	tools?: Record<string, ToolEntry>;
 	/** Instructions to append to system prompt */
 	instructions?: string;
+	/** Per-subagent-type tools that may exceed this preset without a spawn-time
+	 *  confirmation prompt. Keys are agent types (case-insensitive). Any other
+	 *  tool an agent definition requires beyond `tools` prompts on every spawn. */
+	subagentEscapes?: Record<string, string[]>;
 }
 
 interface CompiledFilter {
@@ -163,6 +180,97 @@ function loadPresets(cwd: string): { presets: PresetsConfig; defaultName?: strin
 	return { presets, defaultName };
 }
 
+/**
+ * Load the tools each agent definition requires, mirroring pi-subagents'
+ * discovery precedence: project `.pi/agents/` > shared `.agents/agents/` >
+ * global agents dir. Keys are agent types (frontmatter `name:` wins over the
+ * filename). Types without a file fall back to the embedded defaults.
+ */
+function loadAgentTools(cwd: string): Map<string, string[]> {
+	const dirs = [
+		join(getAgentDir(), "agents"),
+		join(cwd, ".agents", "agents"),
+		join(cwd, CONFIG_DIR_NAME, "agents"),
+	];
+	const agents = new Map<string, string[]>();
+	for (const dir of dirs) {
+		if (!existsSync(dir)) continue;
+		let files: string[];
+		try {
+			files = readdirSync(dir).filter((f) => f.endsWith(".md"));
+		} catch {
+			continue;
+		}
+		for (const file of files) {
+			try {
+				const { frontmatter } = parseFrontmatter<Record<string, unknown>>(
+					readFileSync(join(dir, file), "utf-8"),
+				);
+				if (frontmatter.enabled === false) continue;
+				const declared = typeof frontmatter.name === "string" ? frontmatter.name.trim() : "";
+				const name = declared || basename(file, ".md");
+				agents.set(name, parseAgentTools(frontmatter.tools, frontmatter.disallowed_tools ?? frontmatter.disallowedTools));
+			} catch {
+				// An unreadable agent file is pi-subagents' problem to report;
+				// here it just means no escape calculation for that type.
+			}
+		}
+	}
+	return agents;
+}
+
+/** Directory holding one-shot per-spawn grant files written by the orchestrator. */
+function grantDir(): string {
+	return join(getAgentDir(), "preset-spawn");
+}
+
+interface SpawnGrant {
+	preset?: string;
+	granted?: string[];
+}
+
+/** Record the inherited preset and any confirmed escape tools for the next spawn of `agentType`. */
+function writeSpawnGrant(agentType: string, grant: SpawnGrant): void {
+	try {
+		mkdirSync(grantDir(), { recursive: true });
+		writeFileSync(join(grantDir(), grantFileName(agentType)), JSON.stringify(grant), "utf-8");
+	} catch {
+		// Without the side channel the child still inherits via its session
+		// header; only persist_session:false agents lose the grant.
+	}
+}
+
+/** Read and consume the grant file for `agentType`, if present. */
+function consumeSpawnGrant(agentType: string): SpawnGrant | undefined {
+	const path = join(grantDir(), grantFileName(agentType));
+	if (!existsSync(path)) return undefined;
+	try {
+		const grant = JSON.parse(readFileSync(path, "utf-8")) as SpawnGrant;
+		rmSync(path, { force: true });
+		return grant;
+	} catch {
+		return undefined;
+	}
+}
+
+/**
+ * The preset its parent session last activated, found via the `preset-state`
+ * entry in the parent session file (the child's header points at it).
+ */
+function parentPresetName(ctx: ExtensionContext): string | undefined {
+	const parentSession = ctx.sessionManager.getHeader()?.parentSession;
+	if (!parentSession || !existsSync(parentSession)) return undefined;
+	try {
+		const entries = SessionManager.open(parentSession).getEntries();
+		const presetEntry = entries
+			.filter((e) => e.type === "custom" && e.customType === "preset-state")
+			.pop() as { data?: { name: string } } | undefined;
+		return presetEntry?.data?.name;
+	} catch {
+		return undefined;
+	}
+}
+
 export default function presetExtension(pi: ExtensionAPI) {
 	let presets: PresetsConfig = {};
 	let activePresetName: string | undefined;
@@ -170,6 +278,27 @@ export default function presetExtension(pi: ExtensionAPI) {
 	// Active per-tool filters for the current preset (compiled regexes)
 	let activeToolFilters: Record<string, CompiledFilter> = {};
 	let activeGitPermission: GitToolPermission | undefined;
+	// Desired tool loadout for the active preset: names the preset enables,
+	// before filtering to tools registered at apply time. Re-resolved against
+	// pi.getAllTools() at run preparation, so tools registered later (MCP,
+	// other extensions) join the loadout instead of being locked out.
+	let activeToolNames: string[] | undefined;
+	// Tools an agent definition required beyond the inherited preset, granted
+	// by the user for this one spawn (empty in the orchestrator session).
+	let grantedTools: string[] = [];
+	// True when this session was spawned as a subagent: the inherited preset
+	// is then a hard ceiling, enforced at tool_call time because pi-subagents
+	// re-widens the active tool set to the agent definition's tools.
+	let isSubagentSession = false;
+	// Agent types -> tools their definitions require, loaded on session_start.
+	let agentToolsByType: Map<string, string[]> = new Map();
+
+	// Registered subset of the active preset's desired loadout.
+	function resolveActiveToolNames(): string[] | undefined {
+		if (activeToolNames === undefined) return undefined;
+		const allToolNames = pi.getAllTools().map((t) => t.name);
+		return activeToolNames.filter((n) => allToolNames.includes(n));
+	}
 
 	// Register --preset CLI flag
 	pi.registerFlag("preset", {
@@ -229,22 +358,23 @@ export default function presetExtension(pi: ExtensionAPI) {
 			const allToolNames = pi.getAllTools().map((t) => t.name);
 			// Enabled tools are those listed with a true/object value (false disables explicitly).
 			const requestedNames = Object.keys(preset.tools);
-			const validTools = requestedNames.filter(
-				(n) => allToolNames.includes(n) && preset.tools![n] !== false,
-			);
 			const invalidTools = requestedNames.filter((n) => !allToolNames.includes(n));
 
 			if (invalidTools.length > 0) {
 				ctx.ui.notify(`Preset "${name}": Unknown tools: ${invalidTools.join(", ")}`, "warning");
 			}
 
-			if (validTools.length > 0) {
-				pi.setActiveTools(validTools);
-			}
+			// Store the desired loadout (all enabled names, even ones not yet
+			// registered) and activate the registered subset now. Always
+			// apply, even when empty, so a preset cannot inherit the tools
+			// of the previous preset.
+			activeToolNames = requestedNames.filter((n) => preset.tools![n] !== false);
+			pi.setActiveTools(resolveActiveToolNames() ?? []);
 
 			// Compile per-tool filters for this preset
 			activeToolFilters = compilePresetFilters(preset);
 		} else {
+			activeToolNames = undefined;
 			activeToolFilters = {};
 			activeGitPermission = undefined;
 		}
@@ -252,6 +382,11 @@ export default function presetExtension(pi: ExtensionAPI) {
 		// Store active preset for system prompt injection
 		activePresetName = name;
 		activePreset = preset;
+
+		// Persist immediately, not on the next turn. Waiting for turn_start
+		// left a window where reload/resume/tree navigation restored the
+		// previous preset (last persisted entry / transcript loadout).
+		pi.appendEntry("preset-state", { name });
 
 		return true;
 	}
@@ -281,6 +416,10 @@ export default function presetExtension(pi: ExtensionAPI) {
 			);
 			parts.push(`tools:${enabled.join(",")}`);
 			if (hasFilters) parts.push("filtered");
+		}
+		if (preset.subagentEscapes) {
+			const names = Object.keys(preset.subagentEscapes);
+			if (names.length > 0) parts.push(`subagent-escapes:${names.join(",")}`);
 		}
 		if (preset.instructions) {
 			const truncated =
@@ -438,9 +577,80 @@ export default function presetExtension(pi: ExtensionAPI) {
 		},
 	});
 
+	// Tools an agent definition requires, or the embedded default for its type.
+	function getAgentTools(agentType: string): string[] {
+		const lower = agentType.toLowerCase();
+		for (const [name, tools] of agentToolsByType) {
+			if (name.toLowerCase() === lower) return tools;
+		}
+		for (const [name, tools] of Object.entries(DEFAULT_AGENT_TOOLS)) {
+			if (name.toLowerCase() === lower) return tools;
+		}
+		return [];
+	}
+
+	/** Tools the active preset pre-approves for `agentType` without prompting. */
+	function preApprovedEscapes(agentType: string): string[] | undefined {
+		const escapes = activePreset?.subagentEscapes;
+		if (!escapes) return undefined;
+		const lower = agentType.toLowerCase();
+		for (const [name, tools] of Object.entries(escapes)) {
+			if (name.toLowerCase() === lower) return tools;
+		}
+		return undefined;
+	}
+
 	// Enforce per-tool filters from the active preset. Generic tools use the
 	// legacy regex rules; the structured Git tool is filtered by operation group.
 	pi.on("tool_call", async (event, ctx) => {
+		// Subagent spawns: the spawn itself is always allowed, but tools the
+		// agent definition requires beyond the active preset are an escape
+		// hatch that needs explicit confirmation on every spawn. Accepting
+		// grants them for that spawn only; declining (or having no UI) runs
+		// the child capped at the preset. Either way the inherited preset and
+		// the decision travel to the child via a one-shot grant file, which
+		// the child's session_start consumes.
+		if (event.toolName === "Agent") {
+			const agentType = String((event.input as { subagent_type?: unknown } | undefined)?.subagent_type ?? "").trim();
+			if (agentType && activePresetName) {
+				const presetTools = presetEnabledTools(activePreset?.tools);
+				const fullEscape = computeEscapeTools(getAgentTools(agentType), presetTools);
+				const unapproved = computeEscapeTools(getAgentTools(agentType), presetTools, preApprovedEscapes(agentType));
+				let granted: string[] = [];
+				if (unapproved.length === 0) {
+					// Only pre-approved escapes (or nothing at all): no prompt.
+					granted = fullEscape;
+				} else if (ctx.hasUI) {
+					const ok = await ctx.ui.confirm(
+						`Preset "${activePresetName}"`,
+						`Agent "${agentType}" requires ${unapproved.join(", ")} — outside preset "${activePresetName}". Allow for this spawn only?`,
+					);
+					if (ok) granted = fullEscape;
+				}
+				writeSpawnGrant(agentType, { preset: activePresetName, granted });
+			}
+			return undefined;
+		}
+
+		// Subagent sessions: the inherited preset is a hard ceiling. pi-subagents
+		// re-widens the active tool set to the agent definition's tools after
+		// this extension's session_start, so `setActiveTools` alone cannot hold
+		// the line — block out-of-scope calls here instead. Orchestration tools
+		// are exempt: nested spawns re-enter the Agent branch above and are
+		// capped (no UI to confirm, so no escape is ever granted).
+		if (isSubagentSession && activePreset?.tools) {
+			const orchestration = new Set(["Agent", "get_subagent_result", "steer_subagent", "SubagentWorkflow", "StructuredOutput"]);
+			if (!orchestration.has(event.toolName)) {
+				const effective = new Set([...presetEnabledTools(activePreset.tools), ...grantedTools]);
+				if (!effective.has(event.toolName)) {
+					return {
+						block: true,
+						reason: `Blocked by preset "${activePresetName}" (tool "${event.toolName}" is outside the orchestrator preset for this subagent)`,
+					};
+				}
+			}
+		}
+
 		if (event.toolName === "git" && activeGitPermission) {
 			const operation = (event.input as { operation?: unknown } | undefined)?.operation;
 			const group = getGitOperationGroup(operation);
@@ -518,30 +728,72 @@ export default function presetExtension(pi: ExtensionAPI) {
 		return undefined;
 	});
 
-	// Inject preset instructions into system prompt
+	// Re-apply the active preset's loadout and instructions at run
+	// preparation. setActiveTools() alone only takes effect on the next
+	// run and core restores the loadout from the transcript on resume /
+	// reload / tree navigation, so enforce the preset here, where core
+	// diffs prompt sections and emits the toolsAdded/toolsRemoved patch
+	// for this run. Mutate in place instead of returning a forced
+	// systemPrompt string, which bypasses the structured section diff.
 	pi.on("before_agent_start", async (event) => {
+		const toolNames = resolveActiveToolNames();
+		if (toolNames !== undefined) {
+			event.systemPromptOptions.selectedTools = toolNames;
+		}
+
 		if (activePreset?.instructions) {
-			return {
-				systemPrompt: `${event.systemPrompt}\n\n${activePreset.instructions}`,
-			};
+			event.systemPromptOptions.sections.preset_instructions = activePreset.instructions;
+		} else {
+			delete event.systemPromptOptions.sections.preset_instructions;
 		}
 	});
 
 	// Initialize on session start
-	pi.on("session_start", async (_event, ctx) => {
+	pi.on("session_start", async (event, ctx) => {
 		// Load presets from config files (and the optional default marker)
 		const loaded = loadPresets(ctx.cwd);
 		presets = loaded.presets;
 		const configDefault = loaded.defaultName;
+		agentToolsByType = loadAgentTools(ctx.cwd);
+
+		// Subagent sessions inherit the orchestrator's preset. The orchestrator
+		// records it (plus any confirmed escape tools) in a one-shot grant file
+		// at spawn time; the session header's parent link is the fallback for
+		// spawns that bypass the Agent tool (mentions, RPC, workflows), which
+		// always run capped since no confirmation was possible for them.
+		grantedTools = [];
+		isSubagentSession = false;
+		let inheritedPreset: string | undefined;
+		const sessionName = ctx.sessionManager.getSessionName();
+		const agentType = sessionName?.split("#")[0];
+		if (agentType) {
+			const grant = consumeSpawnGrant(agentType);
+			if (grant) {
+				isSubagentSession = true;
+				grantedTools = grant.granted ?? [];
+				if (grant.preset && presets[grant.preset]) inheritedPreset = grant.preset;
+			}
+		}
+		if (!inheritedPreset) {
+			const parentName = parentPresetName(ctx);
+			if (parentName && presets[parentName]) {
+				inheritedPreset = parentName;
+				isSubagentSession = true;
+			}
+		}
 
 		const presetFlag = pi.getFlag("preset");
 		const flagName = typeof presetFlag === "string" && presetFlag ? presetFlag : undefined;
+		// The flag sets the initial preset for a fresh process only.
+		// Honoring it on reload/resume would revert a mid-session switch.
+		const flagPreset = event.reason === "startup" ? flagName : undefined;
 
-		// Determine which preset to activate on startup, in priority order:
-		//   1. explicit --preset flag (highest priority)
-		//   2. a preset persisted by a previous turn in this session (restore-on-continue)
-		//   3. the preset marked "default" in presets.json (we never start in a no-preset state)
-		let initialPreset: string | undefined = flagName;
+		// Determine which preset to activate, in priority order:
+		//   1. a preset persisted in this session (restore-on-continue/reload)
+		//   2. the orchestrator's preset, for a fresh subagent session
+		//   3. explicit --preset flag, but only on process startup
+		//   4. the preset marked "default" in presets.json (we never start in a no-preset state)
+		let initialPreset: string | undefined;
 
 		if (!initialPreset) {
 			const entries = ctx.sessionManager.getEntries();
@@ -551,6 +803,14 @@ export default function presetExtension(pi: ExtensionAPI) {
 			if (presetEntry?.data?.name && presets[presetEntry.data.name]) {
 				initialPreset = presetEntry.data.name;
 			}
+		}
+
+		if (!initialPreset) {
+			initialPreset = inheritedPreset;
+		}
+
+		if (!initialPreset) {
+			initialPreset = flagPreset;
 		}
 
 		// Start in the preset marked as default; fall back to "readonly" for safety,
@@ -570,20 +830,22 @@ export default function presetExtension(pi: ExtensionAPI) {
 			if (preset) {
 				// Apply for real this time (tools + instructions), not just the name.
 				await applyPreset(initialPreset, preset, ctx);
+				if (grantedTools.length > 0) {
+					// One-spawn escape grant: join the loadout so the child can
+					// see the tools it was explicitly allowed to use.
+					activeToolNames = [...new Set([...(activeToolNames ?? []), ...grantedTools])];
+					pi.setActiveTools(resolveActiveToolNames() ?? []);
+				}
 				ctx.ui.notify(`Preset "${initialPreset}" activated`, "info");
-			} else if (flagName) {
+			} else if (flagPreset) {
 				const available = Object.keys(presets).join(", ") || "(none defined)";
-				ctx.ui.notify(`Unknown preset "${flagName}". Available: ${available}`, "warning");
+				ctx.ui.notify(`Unknown preset "${flagPreset}". Available: ${available}`, "warning");
 			}
 		}
 
 		updateStatus(ctx);
 	});
 
-	// Persist preset state
-	pi.on("turn_start", async () => {
-		if (activePresetName) {
-			pi.appendEntry("preset-state", { name: activePresetName });
-		}
-	});
+	// Preset state is persisted in applyPreset() at switch time; no
+	// turn_start write is needed (it was the source of the restore race).
 }
