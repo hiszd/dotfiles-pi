@@ -2,20 +2,40 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "presets.schema.json",
   "title": "Pi Presets",
-  "description": "Schema for ~/.pi/agent/presets.json (and project-local <cwd>/.pi/presets.json).",
+  "description": "Schema for ~/.pi/agent/presets.json (and project-local <cwd>/.pi/presets.json). Presets are grouped into modes.",
   "type": "object",
   "properties": {
     "$schema": {
       "type": "string",
       "description": "URI or relative path to this schema, used by JSON LSPs for validation."
     },
-    "default": {
+    "defaultMode": {
       "type": "string",
-      "description": "Name of the preset to activate on session start. The session always opens in a preset (there is no 'no-preset' mode)."
+      "description": "Mode active on a fresh session. The session always opens in a preset."
+    },
+    "modes": {
+      "type": "object",
+      "description": "Modes keyed by name. Alt+P cycles presets within a mode; Alt+M switches modes.",
+      "additionalProperties": { "$ref": "#/$defs/mode" }
     }
   },
-  "additionalProperties": { "$ref": "#/$defs/preset" },
+  "additionalProperties": false,
   "$defs": {
+    "mode": {
+      "type": "object",
+      "properties": {
+        "default": {
+          "type": "string",
+          "description": "Preset activated when this mode is entered."
+        },
+        "presets": {
+          "type": "object",
+          "additionalProperties": { "$ref": "#/$defs/preset" }
+        }
+      },
+      "required": ["presets"],
+      "additionalProperties": false
+    },
     "preset": {
       "type": "object",
       "description": "A named preset: configures model, thinking level, enabled tools, and system-prompt instructions.",
@@ -42,7 +62,7 @@
     },
     "tools": {
       "type": "object",
-      "description": "Tools keyed by name. Value is true (enabled), false (disabled), or a permission object (enabled + filtered). Unlisted tools are disabled.",
+      "description": "Tools keyed by name. Value is true (enabled), false (disabled), or a permission object (enabled + filtered). Unlisted tools are disabled. Service Desk tools (sd_*) are only honored in the servicedesk mode.",
       "additionalProperties": { "$ref": "#/$defs/toolEntry" }
     },
     "toolEntry": {

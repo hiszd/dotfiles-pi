@@ -1,37 +1,73 @@
 {
   "$schema": "presets.schema.json",
-  "default": "plan",
-  "plan": {
-    "tools": {
-      "read": true,
-      "grep": true,
-      "find": true,
-      "ls": true,
-      "git": {
-        "permissions": {
-          "read": "allow",
-          "write": "deny"
+  "defaultMode": "normal",
+  "modes": {
+    "normal": {
+      "default": "plan",
+      "presets": {
+        "plan": {
+          "tools": {
+            "read": true,
+            "grep": true,
+            "find": true,
+            "ls": true,
+            "git": {
+              "permissions": {
+                "read": "allow",
+                "write": "deny"
+              },
+              "otherwise": "deny"
+            },
+            "bash": false,
+            "edit": false,
+            "write": false,
+            "webfetch": true
+          },
+          "instructions": "Read-only mode. You may inspect and search the codebase, but do NOT modify, edit, or write any files, and do not run commands that change state. The only tools available are read, grep, find, ls, the read-only webfetch web tool, and the read-only operations of the git tool."
         },
-        "otherwise": "deny"
-      },
-      "bash": false,
-      "edit": false,
-      "write": false,
-      "webfetch": true
+        "full": {
+          "tools": {
+            "read": true,
+            "bash": true,
+            "edit": true,
+            "write": true,
+            "grep": true,
+            "git": true,
+            "find": true,
+            "ls": true,
+            "webfetch": true
+          }
+        }
+      }
     },
-    "instructions": "Read-only mode. You may inspect and search the codebase, but do NOT modify, edit, or write any files, and do not run commands that change state. The only tools available are read, grep, find, ls, the read-only webfetch web tool, and the read-only operations of the git tool."
-  },
-  "full": {
-    "tools": {
-      "read": true,
-      "bash": true,
-      "edit": true,
-      "write": true,
-      "grep": true,
-      "git": true,
-      "find": true,
-      "ls": true,
-      "webfetch": true
+    "servicedesk": {
+      "default": "sd-read",
+      "presets": {
+        "sd-read": {
+          "tools": {
+            "read": true,
+            "grep": true,
+            "find": true,
+            "ls": true,
+            "sd_read": true
+          },
+          "instructions": "Service Desk read-only mode. Use sd_read to look up incidents, users, groups, categories, sites, and departments. You have no tool that changes Service Desk data in this mode. If the user asks for a change, say that the sd-write preset is needed (switch with Alt+P)."
+        },
+        "sd-write": {
+          "tools": {
+            "read": true,
+            "grep": true,
+            "find": true,
+            "ls": true,
+            "sd_read": true,
+            "sd_add_comment": true,
+            "sd_create_incident": true,
+            "sd_update_incident_fields": true,
+            "sd_assign_incident": true
+          },
+          "instructions": "Service Desk write mode. Every Service Desk write tool asks the user to confirm before it sends anything, and every write notifies the requester and assignee. Before calling a write tool, state the exact change in your reply. Use the numeric incident id, not the ticket number. If the user cancels a write, do not retry it without asking. Use sd_read to check current ticket data before changing it. Never attempt to bypass a confirmation."
+        }
+      }
     }
   }
 }

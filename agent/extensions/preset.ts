@@ -1,39 +1,36 @@
 /**
  * Preset Extension
  *
- * Allows defining named presets that configure model, thinking level, tools,
- * and system prompt instructions. Presets are defined in JSON config files
- * and can be activated via CLI flag, /preset command, or Ctrl+Shift+U to cycle.
+ * Presets configure model, thinking level, tools, and system prompt instructions.
+ * They are grouped into modes:
  *
- * Config files (merged, project takes precedence):
+ * - "normal" mode: general presets such as full and plan.
+ * - "servicedesk" mode: Service Desk presets (sd-read, sd-write).
+ *
+ * Alt+P cycles presets inside the active mode. Alt+M switches to the next mode
+ * and activates its default preset. The status bar shows "<mode>:<preset>".
+ *
+ * Config files (merged, project takes precedence by name):
  * - ~/.pi/agent/presets.json (global)
  * - <cwd>/.pi/presets.json (project-local)
  *
- * Example presets.json:
- * ```json
+ * Shape:
  * {
- *   "plan": {
- *     "provider": "openai-codex",
- *     "model": "gpt-5.2-codex",
- *     "thinkingLevel": "high",
- *     "tools": ["read", "grep", "find", "ls"],
- *     "instructions": "You are in PLANNING MODE. Your job is to deeply understand the problem and create a detailed implementation plan.\n\nRules:\n- DO NOT make any changes. You cannot edit or write files.\n- Read files IN FULL (no offset/limit) to get complete context. Partial reads miss critical details.\n- Explore thoroughly: grep for related code, find similar patterns, understand the architecture.\n- Ask clarifying questions if requirements are ambiguous. Do not assume.\n- Identify risks, edge cases, and dependencies before proposing solutions.\n\nOutput:\n- Create a structured plan with numbered steps.\n- For each step: what to change, why, and potential risks.\n- List files that will be modified.\n- Note any tests that should be added or updated.\n\nWhen done, ask the user if they want you to:\n1. Write the plan to a markdown file (e.g., PLAN.md)\n2. Create a GitHub issue with the plan\n3. Proceed to implementation (they should switch to 'implement' preset)"
- *   },
- *   "implement": {
- *     "provider": "anthropic",
- *     "model": "claude-sonnet-4-5",
- *     "thinkingLevel": "high",
- *     "tools": ["read", "bash", "edit", "write"],
- *     "instructions": "You are in IMPLEMENTATION MODE. Your job is to make focused, correct changes.\n\nRules:\n- Keep scope tight. Do exactly what was asked, no more.\n- Read files before editing to understand current state.\n- Make surgical edits. Prefer edit over write for existing files.\n- Explain your reasoning briefly before each change.\n- Run tests or type checks after changes if the project has them (npm test, npm run check, etc.).\n- If you encounter unexpected complexity, STOP and explain the issue rather than hacking around it.\n\nIf no plan exists:\n- Ask clarifying questions before starting.\n- Propose what you'll do and get confirmation for non-trivial changes.\n\nAfter completing changes:\n- Summarize what was done.\n- Note any follow-up work or tests that should be added."
+ *   "defaultMode": "normal",
+ *   "modes": {
+ *     "normal": { "default": "plan", "presets": { "plan": { ... }, "full": { ... } } },
+ *     "servicedesk": { "default": "sd-read", "presets": { "sd-read": { ... }, "sd-write": { ... } } }
  *   }
  * }
- * ```
  *
  * Usage:
- * - `pi --preset plan` - start with plan preset
- * - `/preset` - show selector to switch presets mid-session
- * - `/preset implement` - switch to implement preset directly
- * - `Ctrl+Shift+U` - cycle through presets
+ * - `pi --preset plan` - start in the mode that contains "plan"
+ * - `/preset` - show selector for the active mode
+ * - `/preset <name>` - switch preset (switches mode too if the name belongs to another mode)
+ * - `Alt+P` - cycle presets in the active mode
+ * - `Alt+M` - switch to the next mode
+ * - `/mode` - show mode selector
+ * - `/mode <name>` - switch to a mode by name (e.g. `/mode servicedesk`)
  *
  * CLI flags always override preset values.
  */
@@ -43,44 +40,20 @@ import { join } from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { CONFIG_DIR_NAME, DynamicBorder, getAgentDir } from "@earendil-works/pi-coding-agent";
 import { Container, Key, type SelectItem, SelectList, Text } from "@earendil-works/pi-tui";
-import { getGitOperationGroup, type GitOperationGroup } from "./lib/git-operations.ts";
+import { getGitOperationGroup } from "./lib/git-operations.ts";
+import {
+	enforceServiceDeskPlacement,
+	mergePresetConfigs,
+	parsePresetFile,
+	type GitToolPermission,
+	type PermissionDecision,
+	type Preset,
+	type PresetConfig,
+	type ToolEntry,
+	type ToolPermission,
+} from "./lib/preset-config.ts";
 
-// Preset configuration
-interface ToolPermission {
-	/** Regex patterns. If non-empty, a call must match at least one to be allowed (no prompt). */
-	allow?: string[];
-	/** Regex patterns. If any matches, the call is blocked without prompting. */
-	deny?: string[];
-	/** If true, calls matching neither allow nor deny prompt the user; else allowed silently. */
-	confirm?: boolean;
-}
-
-type PermissionDecision = "allow" | "deny" | "confirm";
-
-/** Structured permissions for the custom Git tool. */
-interface GitToolPermission {
-	permissions?: Partial<Record<GitOperationGroup, PermissionDecision>>;
-	otherwise?: PermissionDecision;
-}
-
-/** A tool entry is either a boolean (enabled/disabled) or a permission object (enabled + filtered). */
-type ToolEntry = boolean | ToolPermission | GitToolPermission;
-
-interface Preset {
-	/** Provider name (e.g., "anthropic", "openai") */
-	provider?: string;
-	/** Model ID (e.g., "claude-sonnet-4-5") */
-	model?: string;
-	/** Thinking level */
-	thinkingLevel?: "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
-	/** Tools keyed by name. Value: true (enabled), false (disabled), or a
-	 *  permission object. Unlisted tools are disabled. The custom `git` tool
-	 *  accepts { permissions: { read?, write? }, otherwise? }. */
-	tools?: Record<string, ToolEntry>;
-	/** Instructions to append to system prompt */
-	instructions?: string;
-}
-
+/** Compiled regex filters for a generic tool. */
 interface CompiledFilter {
 	allow: RegExp[];
 	deny: RegExp[];
@@ -107,75 +80,71 @@ function normalizePermissionDecision(value: unknown, fallback: PermissionDecisio
 	return value === "allow" || value === "deny" || value === "confirm" ? value : fallback;
 }
 
-interface PresetsConfig {
-	[name: string]: Preset;
-}
+const NO_PRESETS_HINT = (): string =>
+	`No presets defined. Add presets to ${join(getAgentDir(), "presets.json")} or ${join(process.cwd(), CONFIG_DIR_NAME, "presets.json")}`;
 
 /**
- * Top-level keys in presets.json that are metadata, not presets.
- * These are excluded from the preset map and from the cycle/selector list.
+ * Load presets from both config files. Project-local entries override global
+ * entries with the same mode and preset name.
  */
-const PRESET_META_KEYS = new Set(["$schema", "default"]);
-
-/**
- * Load presets from config files. Project-local presets override global presets
- * with the same name. Returns the presets map plus the optional `default` startup
- * preset name (project default overrides global).
- */
-function loadPresets(cwd: string): { presets: PresetsConfig; defaultName?: string } {
+function loadPresets(cwd: string): PresetConfig {
+	const warn = (message: string) => console.error(message);
 	const globalPath = join(getAgentDir(), "presets.json");
 	const projectPath = join(cwd, CONFIG_DIR_NAME, "presets.json");
 
-	let globalRaw: Record<string, unknown> = {};
-	let projectRaw: Record<string, unknown> = {};
-
-	if (existsSync(globalPath)) {
+	const readFile = (path: string, label: string): PresetConfig => {
+		if (!existsSync(path)) return { modes: {} };
 		try {
-			globalRaw = JSON.parse(readFileSync(globalPath, "utf-8"));
+			return parsePresetFile(JSON.parse(readFileSync(path, "utf-8")), label, warn);
 		} catch (err) {
-			console.error(`Failed to load global presets from ${globalPath}: ${err}`);
+			warn(`Failed to load ${label} presets from ${path}: ${err}`);
+			return { modes: {} };
 		}
-	}
+	};
 
-	if (existsSync(projectPath)) {
-		try {
-			projectRaw = JSON.parse(readFileSync(projectPath, "utf-8"));
-		} catch (err) {
-			console.error(`Failed to load project presets from ${projectPath}: ${err}`);
-		}
-	}
-
-	// Merge (project overrides global)
-	const merged = { ...globalRaw, ...projectRaw };
-
-	// Extract the startup default marker (if declared)
-	const defaultName = typeof merged["default"] === "string" ? merged["default"] : undefined;
-
-	// Keep only real preset entries (objects), dropping metadata like $schema/default
-	const presets: PresetsConfig = {};
-	for (const [name, value] of Object.entries(merged)) {
-		if (PRESET_META_KEYS.has(name)) continue;
-		if (value && typeof value === "object") {
-			presets[name] = value as Preset;
-		}
-	}
-
-	return { presets, defaultName };
+	const merged = mergePresetConfigs(readFile(globalPath, "global"), readFile(projectPath, "project"));
+	return enforceServiceDeskPlacement(merged, warn);
 }
 
 export default function presetExtension(pi: ExtensionAPI) {
-	let presets: PresetsConfig = {};
+	let config: PresetConfig = { modes: {} };
+	let activeMode: string | undefined;
 	let activePresetName: string | undefined;
 	let activePreset: Preset | undefined;
 	// Active per-tool filters for the current preset (compiled regexes)
 	let activeToolFilters: Record<string, CompiledFilter> = {};
 	let activeGitPermission: GitToolPermission | undefined;
+	// Last preset used in each mode, so switching back returns to it
+	const lastPresetByMode = new Map<string, string>();
 
 	// Register --preset CLI flag
 	pi.registerFlag("preset", {
 		description: "Preset configuration to use",
 		type: "string",
 	});
+
+	function modeNames(): string[] {
+		return Object.keys(config.modes);
+	}
+
+	function presetsIn(mode: string | undefined): Record<string, Preset> {
+		return mode === undefined ? {} : (config.modes[mode]?.presets ?? {});
+	}
+
+	function hasPreset(mode: string, name: string): boolean {
+		return Object.hasOwn(presetsIn(mode), name);
+	}
+
+	function findPresetMode(name: string): string | undefined {
+		return modeNames().find((mode) => hasPreset(mode, name));
+	}
+
+	/** The preset to use when entering a mode: its default, else its first preset. */
+	function defaultPresetFor(mode: string): string | undefined {
+		const declared = config.modes[mode]?.default;
+		if (declared && hasPreset(mode, declared)) return declared;
+		return Object.keys(presetsIn(mode))[0];
+	}
 
 	// Compile the active filter map from a preset's tool entries.
 	function compilePresetFilters(preset: Preset): Record<string, CompiledFilter> {
@@ -203,9 +172,9 @@ export default function presetExtension(pi: ExtensionAPI) {
 	}
 
 	/**
-	 * Apply a preset configuration.
+	 * Apply a preset in a mode: model, thinking level, active tools, and filters.
 	 */
-	async function applyPreset(name: string, preset: Preset, ctx: ExtensionContext): Promise<boolean> {
+	async function applyPreset(mode: string, name: string, preset: Preset, ctx: ExtensionContext): Promise<void> {
 		// Apply model if specified
 		if (preset.provider && preset.model) {
 			const model = ctx.modelRegistry.find(preset.provider, preset.model);
@@ -224,23 +193,19 @@ export default function presetExtension(pi: ExtensionAPI) {
 			pi.setThinkingLevel(preset.thinkingLevel);
 		}
 
-		// Apply tools if specified (map form: name -> true | false | permission object)
+		// Apply tools if specified (map form: name -> true | false | permission object).
+		// Only tools listed as enabled are active; everything else is disabled.
 		if (preset.tools) {
 			const allToolNames = pi.getAllTools().map((t) => t.name);
-			// Enabled tools are those listed with a true/object value (false disables explicitly).
 			const requestedNames = Object.keys(preset.tools);
-			const validTools = requestedNames.filter(
-				(n) => allToolNames.includes(n) && preset.tools![n] !== false,
-			);
+			const validTools = requestedNames.filter((n) => allToolNames.includes(n) && preset.tools![n] !== false);
 			const invalidTools = requestedNames.filter((n) => !allToolNames.includes(n));
 
 			if (invalidTools.length > 0) {
 				ctx.ui.notify(`Preset "${name}": Unknown tools: ${invalidTools.join(", ")}`, "warning");
 			}
 
-			if (validTools.length > 0) {
-				pi.setActiveTools(validTools);
-			}
+			pi.setActiveTools(validTools);
 
 			// Compile per-tool filters for this preset
 			activeToolFilters = compilePresetFilters(preset);
@@ -249,16 +214,28 @@ export default function presetExtension(pi: ExtensionAPI) {
 			activeGitPermission = undefined;
 		}
 
-		// Store active preset for system prompt injection
-		activePresetName = name;
-		activePreset = preset;
-
-		return true;
+		// (state is recorded in activate() before this runs, so a failure here cannot clear the label)
 	}
 
-	/**
-	 * Build description string for a preset.
-	 */
+	/** Apply a named preset in a mode and refresh the status bar. */
+	async function activate(mode: string, name: string, ctx: ExtensionContext): Promise<void> {
+		const preset = presetsIn(mode)[name];
+		if (!preset) return;
+		// Record the selection first so the status label always reflects it.
+		activeMode = mode;
+		activePresetName = name;
+		activePreset = preset;
+		lastPresetByMode.set(mode, name);
+		try {
+			await applyPreset(mode, name, preset, ctx);
+		} catch (err) {
+			ctx.ui.notify(`Preset "${name}" failed to apply: ${err instanceof Error ? err.message : String(err)}`, "error");
+		} finally {
+			updateStatus(ctx);
+		}
+	}
+
+	/** Build description string for a preset. */
 	function buildPresetDescription(preset: Preset): string {
 		const parts: string[] = [];
 
@@ -291,24 +268,19 @@ export default function presetExtension(pi: ExtensionAPI) {
 		return parts.join(" | ");
 	}
 
-	/**
-	 * Show preset selector UI using custom SelectList component.
-	 */
+	/** Show preset selector for the active mode using a custom SelectList component. */
 	async function showPresetSelector(ctx: ExtensionContext): Promise<void> {
-		const presetNames = Object.keys(presets);
-
-		if (presetNames.length === 0) {
-			ctx.ui.notify(
-				`No presets defined. Add presets to ${join(getAgentDir(), "presets.json")} or ${join(ctx.cwd, CONFIG_DIR_NAME, "presets.json")}`,
-				"warning",
-			);
+		const mode = activeMode ?? config.defaultMode;
+		if (!mode || Object.keys(presetsIn(mode)).length === 0) {
+			ctx.ui.notify(NO_PRESETS_HINT(), "warning");
 			return;
 		}
+		const presetNames = Object.keys(presetsIn(mode));
 
 		// Build select items with descriptions
 		const items: SelectItem[] = presetNames.map((name) => {
-			const preset = presets[name];
-			const isActive = name === activePresetName;
+			const preset = presetsIn(mode)[name];
+			const isActive = name === activePresetName && mode === activeMode;
 			return {
 				value: name,
 				label: isActive ? `${name} (active)` : name,
@@ -321,7 +293,7 @@ export default function presetExtension(pi: ExtensionAPI) {
 			container.addChild(new DynamicBorder((str) => theme.fg("accent", str)));
 
 			// Header
-			container.addChild(new Text(theme.fg("accent", theme.bold("Select Preset"))));
+			container.addChild(new Text(theme.fg("accent", theme.bold(`Select Preset (${mode} mode)`))));
 
 			// SelectList with themed styling
 			const selectList = new SelectList(items, Math.min(items.length, 10), {
@@ -357,58 +329,126 @@ export default function presetExtension(pi: ExtensionAPI) {
 		});
 
 		if (!result) return;
-
-		const preset = presets[result];
-		if (preset) {
-			await applyPreset(result, preset, ctx);
-			ctx.ui.notify(`Preset "${result}" activated`, "info");
-			updateStatus(ctx);
-		}
+		await activate(mode, result, ctx);
+		ctx.ui.notify(`Preset "${result}" activated`, "info");
 	}
 
-	/**
-	 * Update status indicator.
-	 */
+	/** Update status indicator as "<mode>:<preset>". */
 	function updateStatus(ctx: ExtensionContext) {
-		if (activePresetName) {
-			ctx.ui.setStatus("preset", ctx.ui.theme.fg("accent", `preset:${activePresetName}`));
+		if (activeMode && activePresetName) {
+			ctx.ui.setStatus("preset", ctx.ui.theme.fg("accent", `${activeMode}:${activePresetName}`));
 		} else {
 			ctx.ui.setStatus("preset", undefined);
 		}
 	}
 
-	function getPresetOrder(): string[] {
-		return Object.keys(presets).sort();
-	}
-
+	/** Alt+P: cycle presets within the active mode only. */
 	async function cyclePreset(ctx: ExtensionContext): Promise<void> {
-		const presetNames = getPresetOrder();
-		if (presetNames.length === 0) {
-			ctx.ui.notify(
-				`No presets defined. Add presets to ${join(getAgentDir(), "presets.json")} or ${join(ctx.cwd, CONFIG_DIR_NAME, "presets.json")}`,
-				"warning",
-			);
+		const mode = activeMode ?? config.defaultMode;
+		const presetNames = Object.keys(presetsIn(mode)).sort();
+		if (!mode || presetNames.length === 0) {
+			ctx.ui.notify(NO_PRESETS_HINT(), "warning");
 			return;
 		}
 
-		const cycleList = presetNames;
 		const currentName = activePresetName ?? presetNames[0];
-		const currentIndex = cycleList.indexOf(currentName);
-		const nextIndex = currentIndex === -1 ? 0 : (currentIndex + 1) % cycleList.length;
-		const nextName = cycleList[nextIndex];
+		const currentIndex = presetNames.indexOf(currentName);
+		const nextIndex = currentIndex === -1 ? 0 : (currentIndex + 1) % presetNames.length;
+		const nextName = presetNames[nextIndex];
 
-		const preset = presets[nextName];
-		if (!preset) return;
+		await activate(mode, nextName, ctx);
+		ctx.ui.notify(`Preset "${nextName}" activated (${mode} mode)`, "info");
+	}
 
-		await applyPreset(nextName, preset, ctx);
-		ctx.ui.notify(`Preset "${nextName}" activated`, "info");
-		updateStatus(ctx);
+	/** Enter a mode, restoring its last preset or its default. */
+	async function enterMode(mode: string, ctx: ExtensionContext): Promise<void> {
+		const remembered = lastPresetByMode.get(mode);
+		const name = remembered && hasPreset(mode, remembered) ? remembered : defaultPresetFor(mode);
+		if (!name) {
+			ctx.ui.notify(`Mode "${mode}" has no presets defined`, "warning");
+			return;
+		}
+		await activate(mode, name, ctx);
+		ctx.ui.notify(`Mode "${mode}" activated (preset "${name}")`, "info");
+	}
+
+	/** Alt+M: switch to the next mode in config order. */
+	async function cycleMode(ctx: ExtensionContext): Promise<void> {
+		const modes = modeNames();
+		if (modes.length === 0) {
+			ctx.ui.notify(NO_PRESETS_HINT(), "warning");
+			return;
+		}
+		const index = activeMode === undefined ? -1 : modes.indexOf(activeMode);
+		await enterMode(modes[(index + 1) % modes.length], ctx);
+	}
+
+	/** Show a selector listing every mode in the config. */
+	async function showModeSelector(ctx: ExtensionContext): Promise<void> {
+		const modes = modeNames();
+		if (modes.length === 0) {
+			ctx.ui.notify(NO_PRESETS_HINT(), "warning");
+			return;
+		}
+
+		const items: SelectItem[] = modes.map((mode) => {
+			const presetNames = Object.keys(presetsIn(mode));
+			return {
+				value: mode,
+				label: mode === activeMode ? `${mode} (active)` : mode,
+				description: `${presetNames.length} preset(s): ${presetNames.join(", ") || "none"}`,
+			};
+		});
+
+		const result = await ctx.ui.custom<string | null>((tui, theme, _kb, done) => {
+			const container = new Container();
+			container.addChild(new DynamicBorder((str) => theme.fg("accent", str)));
+			container.addChild(new Text(theme.fg("accent", theme.bold("Select Mode"))));
+
+			const selectList = new SelectList(items, Math.min(items.length, 10), {
+				selectedPrefix: (text) => theme.fg("accent", text),
+				selectedText: (text) => theme.fg("accent", text),
+				description: (text) => theme.fg("muted", text),
+				scrollInfo: (text) => theme.fg("dim", text),
+				noMatch: (text) => theme.fg("warning", text),
+			});
+
+			selectList.onSelect = (item) => done(item.value);
+			selectList.onCancel = () => done(null);
+
+			container.addChild(selectList);
+			container.addChild(new Text(theme.fg("dim", "↑↓ navigate • enter select • esc cancel")));
+			container.addChild(new DynamicBorder((str) => theme.fg("accent", str)));
+
+			return {
+				render(width: number) {
+					return container.render(width);
+				},
+				invalidate() {
+					container.invalidate();
+				},
+				handleInput(data: string) {
+					selectList.handleInput(data);
+					tui.requestRender();
+				},
+			};
+		});
+
+		if (!result) return;
+		await enterMode(result, ctx);
 	}
 
 	pi.registerShortcut(Key.alt("p"), {
-		description: "Cycle presets",
+		description: "Cycle presets in the active mode",
 		handler: async (ctx) => {
 			await cyclePreset(ctx);
+		},
+	});
+
+	pi.registerShortcut(Key.alt("m"), {
+		description: "Switch mode (normal / servicedesk)",
+		handler: async (ctx) => {
+			await cycleMode(ctx);
 		},
 	});
 
@@ -419,22 +459,46 @@ export default function presetExtension(pi: ExtensionAPI) {
 			// If preset name provided, apply directly
 			if (args?.trim()) {
 				const name = args.trim();
-				const preset = presets[name];
+				const currentMode = activeMode ?? config.defaultMode ?? modeNames()[0];
 
-				if (!preset) {
-					const available = Object.keys(presets).join(", ") || "(none defined)";
-					ctx.ui.notify(`Unknown preset "${name}". Available: ${available}`, "error");
+				if (currentMode && hasPreset(currentMode, name)) {
+					await activate(currentMode, name, ctx);
+					ctx.ui.notify(`Preset "${name}" activated`, "info");
 					return;
 				}
 
-				await applyPreset(name, preset, ctx);
-				ctx.ui.notify(`Preset "${name}" activated`, "info");
-				updateStatus(ctx);
+				// The name belongs to another mode: switch to that mode explicitly.
+				const otherMode = findPresetMode(name);
+				if (otherMode) {
+					await activate(otherMode, name, ctx);
+					ctx.ui.notify(`Mode "${otherMode}" and preset "${name}" activated`, "info");
+					return;
+				}
+
+				const available = Object.keys(presetsIn(currentMode)).join(", ") || "(none defined)";
+				ctx.ui.notify(`Unknown preset "${name}". Available in ${currentMode ?? "no"} mode: ${available}`, "error");
 				return;
 			}
 
 			// Otherwise show selector
 			await showPresetSelector(ctx);
+		},
+	});
+
+	// Register /mode command: selector, or /mode <name> to switch directly
+	pi.registerCommand("mode", {
+		description: "Switch mode (normal, servicedesk)",
+		handler: async (args, ctx) => {
+			const name = args?.trim();
+			if (name) {
+				if (!modeNames().includes(name)) {
+					ctx.ui.notify(`Unknown mode "${name}". Available: ${modeNames().join(", ") || "(none defined)"}`, "error");
+					return;
+				}
+				await enterMode(name, ctx);
+				return;
+			}
+			await showModeSelector(ctx);
 		},
 	});
 
@@ -480,10 +544,7 @@ export default function presetExtension(pi: ExtensionAPI) {
 
 		// Shell tools expose `command`; other tools use their serialized args.
 		const input = event.input as { command?: unknown } | undefined;
-		const text =
-			typeof input?.command === "string"
-				? input.command
-				: JSON.stringify(event.input ?? {});
+		const text = typeof input?.command === "string" ? input.command : JSON.stringify(event.input ?? {});
 
 		// 1) deny -> stop without prompting
 		if (rule.deny.some((re) => re.test(text))) {
@@ -529,61 +590,70 @@ export default function presetExtension(pi: ExtensionAPI) {
 
 	// Initialize on session start
 	pi.on("session_start", async (_event, ctx) => {
-		// Load presets from config files (and the optional default marker)
-		const loaded = loadPresets(ctx.cwd);
-		presets = loaded.presets;
-		const configDefault = loaded.defaultName;
+		config = loadPresets(ctx.cwd);
+		lastPresetByMode.clear();
+		activeMode = undefined;
+		activePresetName = undefined;
+		activePreset = undefined;
 
-		const presetFlag = pi.getFlag("preset");
-		const flagName = typeof presetFlag === "string" && presetFlag ? presetFlag : undefined;
-
-		// Determine which preset to activate on startup, in priority order:
-		//   1. explicit --preset flag (highest priority)
-		//   2. a preset persisted by a previous turn in this session (restore-on-continue)
-		//   3. the preset marked "default" in presets.json (we never start in a no-preset state)
-		let initialPreset: string | undefined = flagName;
-
-		if (!initialPreset) {
-			const entries = ctx.sessionManager.getEntries();
-			const presetEntry = entries
-				.filter((e: { type: string; customType?: string }) => e.type === "custom" && e.customType === "preset-state")
-				.pop() as { data?: { name: string } } | undefined;
-			if (presetEntry?.data?.name && presets[presetEntry.data.name]) {
-				initialPreset = presetEntry.data.name;
-			}
-		}
-
-		// Start in the preset marked as default; fall back to "readonly" for safety,
-		// then to the first defined preset. A session always opens in a preset.
-		if (!initialPreset) {
-			if (configDefault && presets[configDefault]) {
-				initialPreset = configDefault;
-			} else if (presets["readonly"]) {
-				initialPreset = "readonly";
+		// Resuming a session restores the mode and preset it was in. A new session has
+		// no saved state here, so it falls through to the default below.
+		let lastStored: { mode: string; name: string } | undefined;
+		let storedUnknown: string | undefined;
+		const storedEntries = ctx.sessionManager.getEntries() as Array<{ type: string; customType?: string; data?: { mode?: string; name?: string } }>;
+		const stored = storedEntries.filter((e) => e.type === "custom" && e.customType === "preset-state");
+		// Only the session's final saved state counts.
+		const latest = stored.at(-1)?.data;
+		if (latest?.name) {
+			// Entries written before modes existed have no mode; find its owner.
+			const mode = latest.mode ?? findPresetMode(latest.name);
+			if (mode && hasPreset(mode, latest.name)) {
+				lastPresetByMode.set(mode, latest.name);
+				lastStored = { mode, name: latest.name };
 			} else {
-				initialPreset = getPresetOrder()[0];
+				storedUnknown = latest.name;
 			}
 		}
 
-		if (initialPreset) {
-			const preset = presets[initialPreset];
-			if (preset) {
-				// Apply for real this time (tools + instructions), not just the name.
-				await applyPreset(initialPreset, preset, ctx);
-				ctx.ui.notify(`Preset "${initialPreset}" activated`, "info");
-			} else if (flagName) {
-				const available = Object.keys(presets).join(", ") || "(none defined)";
-				ctx.ui.notify(`Unknown preset "${flagName}". Available: ${available}`, "warning");
+		const flagName = pi.getFlag("preset");
+		const requested = typeof flagName === "string" && flagName ? flagName : undefined;
+
+		// Startup priority: --preset flag, then the resumed session's last preset,
+		// then the default mode (normal:plan) for new sessions.
+		let target: { mode: string; name: string } | undefined;
+		if (requested) {
+			const mode = findPresetMode(requested);
+			if (mode) {
+				target = { mode, name: requested };
+			} else {
+				const available = modeNames().flatMap((m) => Object.keys(presetsIn(m))).join(", ") || "(none defined)";
+				ctx.ui.notify(`Unknown preset "${requested}". Available: ${available}`, "warning");
 			}
+		}
+		if (!target && storedUnknown) {
+			ctx.ui.notify(`Saved preset "${storedUnknown}" no longer exists; starting in normal:plan`, "warning");
+		}
+		if (!target) target = lastStored;
+		if (!target) {
+			const mode = config.defaultMode && config.modes[config.defaultMode] ? config.defaultMode : modeNames()[0];
+			const name = mode ? defaultPresetFor(mode) : undefined;
+			if (mode && name) target = { mode, name };
+		}
+
+		if (target) {
+			await activate(target.mode, target.name, ctx);
+			ctx.ui.notify(`Preset "${target.name}" activated (${target.mode} mode)`, "info");
+		} else {
+			ctx.ui.notify(NO_PRESETS_HINT(), "warning");
 		}
 
 		updateStatus(ctx);
 	});
 
-	// Persist preset state
+	// Persist mode and preset state
 	pi.on("turn_start", async () => {
-		if (activePresetName) {
-			pi.appendEntry("preset-state", { name: activePresetName });
+		if (activeMode && activePresetName) {
+			pi.appendEntry("preset-state", { mode: activeMode, name: activePresetName });
 		}
 	});
 }
