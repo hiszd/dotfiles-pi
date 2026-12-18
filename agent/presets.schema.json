@@ -53,6 +53,14 @@
           "enum": ["off", "minimal", "low", "medium", "high", "xhigh", "max"]
         },
         "tools": { "$ref": "#/$defs/tools" },
+        "subagentEscapes": {
+          "type": "object",
+          "description": "Tools that subagents of the given type may use beyond this preset without a spawn-time confirmation prompt. Any other tool an agent definition requires beyond `tools` prompts on every spawn.",
+          "additionalProperties": {
+            "type": "array",
+            "items": { "type": "string" }
+          }
+        },
         "instructions": {
           "type": "string",
           "description": "Text appended to the system prompt while this preset is active."

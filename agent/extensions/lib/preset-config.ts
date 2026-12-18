@@ -41,6 +41,10 @@ export interface Preset {
 	tools?: Record<string, ToolEntry>;
 	/** Instructions to append to system prompt */
 	instructions?: string;
+	/** Per-subagent-type tools that may exceed this preset without a spawn-time
+	 *  confirmation prompt. Keys are agent types (case-insensitive). Any other
+	 *  tool an agent definition requires beyond `tools` prompts on every spawn. */
+	subagentEscapes?: Record<string, string[]>;
 }
 
 export interface ModeConfig {
